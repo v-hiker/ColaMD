@@ -11,7 +11,8 @@
 
 import { tableEditing } from './table-editing'
 import { Compartment, EditorState, RangeSet, type Extension } from '@codemirror/state'
-import { EditorView, drawSelection, dropCursor, highlightSpecialChars, rectangularSelection, crosshairCursor, Decoration } from '@codemirror/view'
+import { EditorView, dropCursor, highlightSpecialChars, rectangularSelection, crosshairCursor, Decoration } from '@codemirror/view'
+import { perLineDrawSelection, tripleClickLineSelection } from './selection-layer'
 import { syntaxTree } from '@codemirror/language'
 import { undo, redo } from '@codemirror/commands'
 import { paragraphLayout } from './paragraph-layout'
@@ -174,8 +175,8 @@ export function createEditorCore(parent: HTMLElement, options: EditorOptions = {
   const extension = [
     // 状态层：语言、高亮、撤销栈、缩进、快捷键（无 DOM，可进 harness）
     stateExtensions(),
-    // 以下是 view 层：选区绘制、拖放光标、特殊字符、主题
-    drawSelection(),
+    // 以下是 view 层：选区绘制（逐行按各自内边距画，不跨行出血）、拖放光标、特殊字符、主题
+    perLineDrawSelection(),
     cursorColors,
     // 自动换行。CodeMirror 默认**不换行**，长行会横向滚动；markdown 正文必须换行。
     EditorView.lineWrapping,
@@ -224,8 +225,10 @@ export function createEditorCore(parent: HTMLElement, options: EditorOptions = {
     // 检索高亮。面板靠 effect 改它，而 effect 得有 StateField 接住；
     // 不装这一条，检索面板会以为高亮画上了，实际什么也没发生。
     searchHighlightField,
+    // 列表前缀与任务复选框原子区间：一次跨过 `[ ] ` 与有序列表的 `1. ` 前缀。
     listPrefixAtomicRanges,
     tableEditing,
+    tripleClickLineSelection,
     editableCompartment.of(editabilityExtensions(options.editable ?? true)),
     // 文档变化的唯一出口：把新文本交给外壳
     EditorView.updateListener.of((update) => {
