@@ -16,11 +16,12 @@
 import { spawn } from 'node:child_process'
 import { mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 import { assertBuildFresh } from './build-freshness.mjs'
-import { stopVerifyApp, verifyWorkdir } from './verify-workdir.mjs'
+import { stopVerifyApp, verifyWorkdir, waitForDebugPort } from './verify-workdir.mjs'
 
-const APP = new URL('..', import.meta.url).pathname.replace(/\/$/, '')
+const APP = fileURLToPath(new URL('..', import.meta.url)).replace(/\/$/, '')
 assertBuildFresh()
 const { dir: WORK, udd } = verifyWorkdir('features')
 const launcher = process.env.COLAMD_VERIFY_VISIBLE === '1' ? join(WORK, 'launch.cjs') : 'scripts/offscreen-window.cjs'
@@ -936,12 +937,12 @@ async function checkCodeCursor(renderer) {
 /** 语法速查：单独开一次窗口量一遍（它和夹具不是同一份文档）。 */
 async function checkCheatsheet() {
   const source = join(APP, 'resources', 'templates', 'cheatsheet.md')
-  const port = 9990 + Math.floor(Math.random() * 9)
   const child = spawn('npx', ['electron', launcher, source, `--user-data-dir=${join(WORK, 'udd-cheatsheet')}`,
-    `--remote-debugging-port=${port}`
+    '--remote-debugging-port=0'
   ], { cwd: APP, stdio: 'ignore', detached: true })
 
   try {
+    const port = await waitForDebugPort(join(WORK, 'udd-cheatsheet'), child)
     const page = await waitTarget(port, (t) => t.type === 'page' && /index\.html/.test(t.url))
     const renderer = await connect(page.webSocketDebuggerUrl)
     await renderer.send('Emulation.setFocusEmulationEnabled', { enabled: true })
@@ -1215,12 +1216,12 @@ async function checkListTableExport(renderer) {
 async function checkTyping() {
   const source = join(WORK, 'typing.md')
   writeFileSync(source, '')
-  const port = 9995 + Math.floor(Math.random() * 4)
   const child = spawn('npx', ['electron', 'scripts/offscreen-window.cjs', source,
-    `--user-data-dir=${join(WORK, 'udd-typing')}`, `--remote-debugging-port=${port}`
+    `--user-data-dir=${join(WORK, 'udd-typing')}`, '--remote-debugging-port=0'
   ], { cwd: APP, stdio: 'ignore', detached: true })
 
   try {
+    const port = await waitForDebugPort(join(WORK, 'udd-typing'), child)
     const page = await waitTarget(port, (t) => t.type === 'page' && /index\.html/.test(t.url))
     const renderer = await connect(page.webSocketDebuggerUrl)
     await renderer.send('Emulation.setFocusEmulationEnabled', { enabled: true })
@@ -1277,12 +1278,13 @@ async function checkTyping() {
     await pressKey(renderer, 'Backspace', 'Backspace', 8)
     check('标题前退格一次变回段落', (await docText()) === '一级', JSON.stringify(await docText()))
 
-    // 3. 引用里回车自动续 `> `（屏幕上是引用，文件里也得是）
+    // 3. 引用里回车和顶层一样新起一段：中间隔一行空 `>` 作分隔，新段带 `> `（屏幕上是引用，文件里也得是）
     await clearDoc()
     await insert('> 引用')
     await pressKey(renderer, 'Enter', 'Enter', 13)
-    check('引用里回车自动续 >', (await docText()) === '> 引用\n> ', JSON.stringify(await docText()))
+    check('引用里回车自动续 >', (await docText()) === '> 引用\n>\n> ', JSON.stringify(await docText()))
     // 每行露出几个 `>`：只有整个引用块还没有字时才露，引用里分段的空 `>` 行照常藏
+    // （段落排版把分段的空 `>` 行收成段距，不再单独占一行）
     const quoteMarks = async (text) => JSON.parse(await evaluate(renderer, `(() => {
       const view = document.querySelector('.cm-content').cmTile.root.view
       view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: ${JSON.stringify(text)} }, selection: { anchor: 0 } })
@@ -1293,11 +1295,11 @@ async function checkTyping() {
       ['刚打出的 > 露出来', '>', [1]],
       ['刚打出的 > 加空格仍露出来', '> ', [1]],
       ['只有空 > 的引用都露出来', '>\n>', [1, 1]],
-      ['两段引用之间的空 > 不露', '> 第一段\n>\n> 第二段', [0, 0, 0]],
+      ['两段引用之间的空 > 不露', '> 第一段\n>\n> 第二段', [0, 0]],
       ['引用开头的空 > 不露', '>\n> 正文', [0, 0]],
       ['嵌套引用刚打出的内层 > 露出来', '> 甲\n> >', [0, 1]],
-      ['嵌套引用分段的空 > 不露', '> > 甲\n> >\n> > 乙', [0, 0, 0]],
-      ['列表里的引用分段不露 >', '- > 甲\n  >\n  > 乙', [0, 0, 0]],
+      ['嵌套引用分段的空 > 不露', '> > 甲\n> >\n> > 乙', [0, 0]],
+      ['列表里的引用分段不露 >', '- > 甲\n  >\n  > 乙', [0, 0]],
     ]) {
       const got = await quoteMarks(text)
       check(label, JSON.stringify(got) === JSON.stringify(expected), `文档=${JSON.stringify(text)} 每行露出的 >=${JSON.stringify(got)}`)
@@ -1418,13 +1420,13 @@ function main() {
     writeFileSync(source, fixture(), 'utf8')
     writeFileSync(join(WORK, 'pixel.png'), PIXEL_PNG)
 
-    const port = 9960 + Math.floor(Math.random() * 30)
     const child = spawn('npx', ['electron', launcher, source, `--user-data-dir=${udd}`,
-      `--remote-debugging-port=${port}`
+      '--remote-debugging-port=0'
     ], { cwd: APP, stdio: 'ignore', detached: true })
 
     let fullChecksComplete = false
     try {
+      const port = await waitForDebugPort(udd, child)
       const page = await waitTarget(port, (t) => t.type === 'page' && /index\.html/.test(t.url))
       const renderer = await connect(page.webSocketDebuggerUrl)
       // CodeMirror 只为**视口内**的行建 DOM。夹具比一屏长，视口不高的话下半段根本不在

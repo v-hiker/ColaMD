@@ -30,6 +30,8 @@ export interface EditorOptions {
   doc?: string
   /** 文档变化时回调，参数是当前完整文本。 */
   onChange?: (markdown: string) => void
+  /** 仅需变更通知时无需拼接全文。 */
+  onDocumentChange?: () => void
   /** 是否可编辑（放映幻灯片时会锁住）。 */
   editable?: boolean
 }
@@ -138,10 +140,11 @@ const ATOMIC_MARK = Decoration.replace({})
  * 里钉住，facet 和 DOM 属性在这里拆成两件事。
  */
 function editabilityExtensions(editable: boolean): Extension {
+  if (editable) return EditorView.editable.of(true)
   return [
-    EditorView.editable.of(editable),
-    EditorState.readOnly.of(!editable),
-    EditorState.changeFilter.of((tr) => editable || !tr.docChanged),
+    EditorView.editable.of(false),
+    EditorState.readOnly.of(true),
+    EditorState.changeFilter.of((tr) => !tr.docChanged),
   ]
 }
 
@@ -230,11 +233,11 @@ export function createEditorCore(parent: HTMLElement, options: EditorOptions = {
     tableEditing,
     tripleClickLineSelection,
     editableCompartment.of(editabilityExtensions(options.editable ?? true)),
-    // 文档变化的唯一出口：把新文本交给外壳
+    // 只有请求完整字符串的调用方才需要展开文本树。
     EditorView.updateListener.of((update) => {
-      if (update.docChanged && changeListener) {
-        changeListener(update.state.doc.toString())
-      }
+      if (!update.docChanged) return
+      changeListener?.(update.state.doc.toString())
+      options.onDocumentChange?.()
     }),
   ]
 
@@ -283,7 +286,7 @@ export function createEditorCore(parent: HTMLElement, options: EditorOptions = {
 
     appendText(text: string): void {
       const end = view.state.doc.length
-      const needsBreak = end > 0 && !view.state.doc.toString().endsWith('\n')
+      const needsBreak = end > 0 && view.state.doc.sliceString(end - 1) !== '\n'
       view.dispatch({
         changes: { from: end, insert: (needsBreak ? '\n' : '') + text },
         selection: { anchor: end + (needsBreak ? 1 : 0) + text.length },

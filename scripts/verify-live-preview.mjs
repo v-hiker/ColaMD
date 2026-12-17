@@ -3,11 +3,12 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import vm from 'node:vm'
 import ts from 'typescript'
 
 const require = createRequire(import.meta.url)
-const root = new URL('..', import.meta.url).pathname
+const root = fileURLToPath(new URL('..', import.meta.url))
 const { EditorState, ChangeSet } = require('@codemirror/state')
 const { markdown } = require('@codemirror/lang-markdown')
 const language = require('@codemirror/language')
@@ -21,7 +22,7 @@ const cache = new Map()
 function load(path) {
   if (cache.has(path)) return cache.get(path)
   let source = readFileSync(path, 'utf8')
-  if (path.endsWith('/live-preview.ts')) source += '\nexport { parseRefresh, buildDecorations }'
+  if (/[\\/]live-preview\.ts$/.test(path)) source += '\nexport { parseRefresh, buildDecorations, resolveImageSrc }'
   const code = ts.transpileModule(source, { compilerOptions: {
     module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true,
   } }).outputText
@@ -42,7 +43,7 @@ function load(path) {
   vm.runInThisContext(`(function(require,exports,setTimeout){${code}\n})`)(localRequire, exports, callback => timers.push(callback))
   return exports
 }
-const { parseRefresh, buildDecorations, decorationsRefreshEffect, livePreviewField } =
+const { parseRefresh, buildDecorations, decorationsRefreshEffect, livePreviewField, resolveImageSrc, setImageUrlResolver, documentFileUrlField, setDocumentFileUrlEffect } =
   load(resolve(root, 'src/renderer/editor/live-preview.ts'))
 
 function refreshCase(name, oldLength, parsed, changes, nextParsed, expected) {
@@ -145,5 +146,67 @@ for (const [doc, math, highlights, excluded] of fixtures) {
     assert.equal(scans, /[$\\]/.test(doc) ? 1 : 0, '无公式定界符跳过公式扫描')
   })
 }
+const base = 'file:///Users/me/notes/doc.md'
+check('图片地址：未设解析钩子时保持原有规则', () => {
+  assert.equal(resolveImageSrc('img/a.png', base), 'file:///Users/me/notes/img/a.png')
+  assert.equal(resolveImageSrc(' <../shared/a b.png> ', base), 'file:///Users/me/shared/a%20b.png')
+  assert.equal(resolveImageSrc('https://example.com/a.png', base), 'https://example.com/a.png')
+  assert.equal(resolveImageSrc('data:image/png;base64,AA', base), 'data:image/png;base64,AA')
+  assert.equal(resolveImageSrc('img/a.png', null), 'img/a.png')
+})
+check('图片地址：解析钩子接管、放行与卸下', () => {
+  const calls = []
+  setImageUrlResolver((src, from) => {
+    calls.push([src, from])
+    return /^https?:/.test(src) ? null : 'app-image://local/' + encodeURIComponent(src)
+  })
+  try {
+    assert.equal(resolveImageSrc(' <img/a b#1.png> ', base), 'app-image://local/img%2Fa%20b%231.png')
+    assert.deepEqual(calls[0], ['img/a b#1.png', base], '钩子拿到去掉尖括号的原始地址和文档地址')
+    assert.equal(resolveImageSrc('https://example.com/a.png', base), 'https://example.com/a.png', '返回 null 走默认规则')
+  } finally {
+    setImageUrlResolver(null)
+  }
+  assert.equal(resolveImageSrc('img/a.png', base), 'file:///Users/me/notes/img/a.png', '卸下后恢复默认')
+})
+check('图片地址：钩子结果画到屏幕上，源码字节不变', () => {
+  const doc = '前文\n\n![图](<img/a b.png>)\n'
+  setImageUrlResolver(src => 'app-image://local/' + encodeURIComponent(src))
+  try {
+    const state = EditorState.create({ doc, extensions: [markdown(), documentFileUrlField] })
+      .update({ effects: setDocumentFileUrlEffect.of(base) }).state
+    const sources = []
+    for (let c = buildDecorations(state, null).iter(); c.value; c.next()) {
+      const widget = c.value.spec.widget
+      if (widget?.constructor.name === 'ImageWidget') sources.push(widget.src)
+    }
+    assert.deepEqual(sources, ['app-image://local/img%2Fa%20b.png'])
+    assert.equal(state.doc.toString(), doc)
+  } finally {
+    setImageUrlResolver(null)
+  }
+})
+check('价格、转义美元、全角数字与同一行后续合法公式', () => {
+  const { scanMath } = load(resolve(root, 'src/renderer/editor/math-scan.ts'))
+  const prices = '$19.95 '.repeat(3000)
+  const text = prices + '$a\\$b$ 和 $x$３ 与 $ok$，$y\\\\$'
+  assert.deepEqual(scanMath(text).map(range => range.code), ['ok', 'y\\\\'])
+  const source = '😀$x$\n$y$\n$z$'
+  assert.deepEqual(scanMath(source, [{ from: 6, to: 9 }, { from: 1, to: 7 }]),
+    [{ from: 10, to: 13, code: 'z', block: true }])
+})
+
+check('字数统计跨子树合并段落，改动和撤销复用旧文档', () => {
+  const { documentStats } = load(resolve(root, 'src/renderer/editor/statistics.ts'))
+  const old = EditorState.create({ doc: "中\n\nalpha-beta 12.5\n \n😀\n".repeat(200) })
+  const original = documentStats(old.doc)
+  assert.deepEqual([original.characters, original.tokens, original.paragraphs], [3400, 600, 401])
+  for (let i = 0; i < old.doc.length; i += 61) {
+    const doc = old.update({ changes: { from: i, to: Math.min(i + 3, old.doc.length), insert: '一\n\nTwo' } }).state.doc
+    assert.deepEqual(documentStats(doc), documentStats(doc.toString()))
+  }
+  assert.equal(documentStats(old.doc), original)
+})
+
 console.log(`装饰层专项：${passed} 通过，${failed} 失败`)
 if (failed) throw new Error('装饰层专项失败')

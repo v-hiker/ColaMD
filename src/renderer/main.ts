@@ -1,6 +1,7 @@
 import { forceParsing } from '@codemirror/language'
 import type { ImageExportDestination } from '../preload/index'
 import { createEditor, finishEditorComposition, focusEditor, getMarkdown, getEditorView, getEditorScroller, onEditorJumpPhase, setMarkdown, setEditorEditable, setReadingMode, openImageOverlay, getEditorState, restoreEditorState, applyMarkdownStyle, runFormatCommand, jumpToLine, jumpToHeading, setCleanExport, setDocumentFileUrl, remeasureEditor, type FormatCommandId } from './editor/editor'
+import { documentStats } from './editor/statistics'
 import { markdownForWord } from './editor/mermaid-export'
 import { withDiagramZoomPaused } from './editor/mermaid-bridge'
 import { jumpToSourceLine, sourceLineTops, sourcePositionTop } from './editor/source-line'
@@ -81,9 +82,7 @@ let panelHideCleanup: (() => void) | null = null
 let outlineUpdateQueued = false
 // Outline doubles as a reading-progress view (#64): the entry for the section
 // currently at the top of the viewport is highlighted and kept visible.
-// outlineItems only caches source-mode line numbers; visual mode re-queries
-// the live DOM at use time because Milkdown recreates heading nodes whenever
-// the content is re-set, which silently detaches cached element references.
+// Both modes use zero-based source lines. Resolve screen positions at scroll time.
 let outlineItems: OutlineItem[] = []
 let outlineActiveIndex = -1
 let outlineSyncQueued = false
@@ -978,20 +977,6 @@ function applyContent(content: string): void {
 }
 
 // --- Document statistics (top-right hover indicator) ---
-function countCharacters(content: string): number {
-  return content.replace(/\s/g, '').length
-}
-
-function countTokens(content: string): number {
-  const tokens = content.match(/[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF\u3040-\u30FF\uAC00-\uD7AF]|[A-Za-z]+(?:['’\\-][A-Za-z]+)*|\d+(?:[.,]\d+)*/g)
-  return tokens?.length ?? 0
-}
-
-function countParagraphs(content: string): number {
-  const normalized = content.replace(/\r\n?/g, '\n').trim()
-  return normalized ? normalized.split(/\n\s*\n+/).filter((block) => block.trim()).length : 0
-}
-
 function setToolbarTip(el: HTMLElement, label: string): void {
   el.setAttribute('aria-label', label)
   const tip = el.querySelector('.toolbar-tip')
@@ -999,10 +984,11 @@ function setToolbarTip(el: HTMLElement, label: string): void {
 }
 
 function updateWordCount(content?: string): void {
-  const text = content ?? getContent()
+  const doc = content ?? (sourceModeActive ? sourceEl().value : getEditorState()?.doc ?? '')
+  const { characters, tokens, paragraphs } = documentStats(doc)
   setToolbarTip(wordCountEl(), isChinese()
-    ? `${countCharacters(text)} 字 · ${countTokens(text)} 词 · ${countParagraphs(text)} 段`
-    : `${countCharacters(text)} chars · ${countTokens(text)} words · ${countParagraphs(text)} paragraphs`)
+    ? `${characters} 字 · ${tokens} 词 · ${paragraphs} 段`
+    : `${characters} chars · ${tokens} words · ${paragraphs} paragraphs`)
 }
 
 // --- Reveal the current file in the OS file manager ---
@@ -1271,7 +1257,7 @@ function setPanelMode(mode: 'files' | 'outline'): void {
 interface OutlineItem {
   level: number
   title: string
-  line?: number
+  line: number
 }
 
 // 大纲从源码文本里读，不从渲染后的 DOM 里找。
@@ -1293,7 +1279,17 @@ function renderOutline(): void {
   // teardown plus forced layout per frame for output nobody could see.
   if (!outlineVisible()) return
   const list = outlineListEl()
-  outlineItems = sourceModeActive ? documentHeadings(sourceEl().value) : visualOutline()
+  const next = sourceModeActive ? documentHeadings(sourceEl().value) : visualOutline()
+  // 正文变化通常只会挪动标题行号。保留按钮、焦点和面板的滚动位置。
+  const unchanged = next.length === outlineItems.length && next.every((item, i) =>
+    item.title === outlineItems[i].title && item.level === outlineItems[i].level)
+  outlineItems = next
+  sourceOutlineTopsCache = null
+  if (unchanged) {
+    scheduleOutlineActiveSync()
+    return
+  }
+  activeOutlineButton = null
   list.innerHTML = ''
   if (outlineItems.length === 0) {
     outlineActiveIndex = -1
@@ -1316,8 +1312,8 @@ function renderOutline(): void {
       if (!current) return
       if (sourceModeActive) {
         beginOutlineJump()
-        jumpToSourceLine(sourceEl(), (current.line ?? 0) + 1)
-      } else if (current.line !== undefined) {
+        jumpToSourceLine(sourceEl(), current.line + 1)
+      } else {
         // 视觉模式：交给编辑器自己跳，它会同时把光标放过去。
         // flashHeadingOnArrival 的信号靠编辑器内部的落点装饰发出，这里只管跳。
         beginOutlineJump()
@@ -1332,29 +1328,31 @@ function renderOutline(): void {
   scheduleOutlineActiveSync()
 }
 
+let activeOutlineButton: HTMLButtonElement | null = null
+
 function applyOutlineActive(): void {
-  const list = outlineListEl()
-  const buttons = list.querySelectorAll<HTMLButtonElement>('button')
-  buttons.forEach((button, index) => {
-    button.classList.toggle('active', index === outlineActiveIndex)
-  })
-  // Keep the tracked section visible in long documents.
-  const active = buttons[outlineActiveIndex]
-  if (active) revealOutlineEntry(active)
+  activeOutlineButton?.classList.remove('active')
+  const button = outlineListEl().children[outlineActiveIndex]?.querySelector('button') ?? null
+  activeOutlineButton = button
+  if (button) {
+    button.classList.add('active')
+    revealOutlineEntry(button)
+  }
 }
 
-// Manual reveal of the active entry inside the panel. scrollIntoView() must
-// not be used here: it would also interrupt the smooth scroll of the content
-// pane started by an outline click, so only the panel's own scroller moves.
+// Manual reveal of the active entry inside the outline list. scrollIntoView()
+// must not be used here: it would also interrupt the smooth scroll of the
+// content pane started by an outline click, so only the list's own scroller
+// moves.
 function revealOutlineEntry(button: HTMLButtonElement): void {
-  const panel = filePanelEl()
-  const panelTop = panel.getBoundingClientRect().top
-  const top = button.getBoundingClientRect().top - panelTop + panel.scrollTop
+  const list = outlineListEl()
+  const listTop = list.getBoundingClientRect().top
+  const top = button.getBoundingClientRect().top - listTop + list.scrollTop
   const bottom = top + button.offsetHeight
-  if (top < panel.scrollTop) {
-    panel.scrollTop = top
-  } else if (bottom > panel.scrollTop + panel.clientHeight) {
-    panel.scrollTop = bottom - panel.clientHeight
+  if (top < list.scrollTop) {
+    list.scrollTop = top
+  } else if (bottom > list.scrollTop + list.clientHeight) {
+    list.scrollTop = bottom - list.clientHeight
   }
 }
 
@@ -1413,59 +1411,43 @@ function syncOutlineActive(): void {
   setActiveOutlineIndex(sourceModeActive ? sourceActiveIndex() : visualActiveIndex())
 }
 
-// 视觉模式下的阅读进度：拿每一条标题所在行在正文坐标系里的位置，跟视口顶部比。
-//
-// 旧实现找的是 DOM 里的 <h1>…<h6> 元素（ProseMirror 会把标题渲成真标签）。CodeMirror 不产
-// 生这些元素，标题只是带装饰的一行文字，所以改成用编辑器自己的行位置来算：
-// lineBlockAt 给出行在正文坐标系里的 top，减去滚动量就是它相对视口的位置。
+// 标题行按文档顺序排列，折叠的行可能同高。找最后一个到达阈值的标题。
+function lastHeadingAt(limit: number, top: (index: number) => number): number {
+  let lo = 0, hi = outlineItems.length
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1
+    if (top(mid) <= limit) lo = mid + 1
+    else hi = mid
+  }
+  return lo - 1
+}
+
 function visualActiveIndex(): number {
   const view = getEditorView()
   if (!view) return -1
   const container = editorScroller()
-  const atBottom = container.scrollTop + container.clientHeight >= container.scrollHeight - 2
-  if (atBottom) return outlineItems.length - 1
-  const threshold = Math.min(96, container.clientHeight * 0.2)
-  let index = -1
-  for (let i = 0; i < outlineItems.length; i += 1) {
+  const { scrollTop, clientHeight, scrollHeight } = container
+  if (scrollTop + clientHeight >= scrollHeight - 2) return outlineItems.length - 1
+  const doc = view.state.doc
+  return lastHeadingAt(scrollTop + Math.min(96, clientHeight * 0.2), i => {
     const line = outlineItems[i].line
-    if (line === undefined || line >= view.state.doc.lines) continue
-    const top = view.lineBlockAt(view.state.doc.line(line + 1).from).top
-    if (top - container.scrollTop > threshold) break
-    index = i
-  }
-  return index
+    return line < doc.lines ? view.lineBlockAt(doc.line(line + 1).from).top : Infinity
+  })
 }
 
-let sourceOutlineTopsCache: { value: string; width: number; key: string; tops: number[] } | null = null
-
-function getSourceOutlineTops(source: HTMLTextAreaElement): number[] {
-  const lines = outlineItems.map((item) => item.line ?? 0)
-  const key = lines.join(',')
-  if (
-    sourceOutlineTopsCache
-    && sourceOutlineTopsCache.value === source.value
-    && sourceOutlineTopsCache.width === source.clientWidth
-    && sourceOutlineTopsCache.key === key
-  ) {
-    return sourceOutlineTopsCache.tops
-  }
-  const tops = sourceLineTops(source, lines)
-  sourceOutlineTopsCache = { value: source.value, width: source.clientWidth, key, tops }
-  return tops
-}
+let sourceOutlineTopsCache: { value: string; width: number; tops: number[] } | null = null
 
 function sourceActiveIndex(): number {
   const source = sourceEl()
-  const atBottom = source.scrollTop + source.clientHeight >= source.scrollHeight - 2
-  if (atBottom) return outlineItems.length - 1
-  const threshold = Math.min(96, source.clientHeight * 0.2)
-  const tops = getSourceOutlineTops(source)
-  let index = -1
-  for (let i = 0; i < tops.length; i += 1) {
-    if (tops[i] - source.scrollTop > threshold) break
-    index = i
+  const { scrollTop, clientHeight, scrollHeight, clientWidth } = source
+  if (scrollTop + clientHeight >= scrollHeight - 2) return outlineItems.length - 1
+  const value = source.value
+  if (!sourceOutlineTopsCache || sourceOutlineTopsCache.value !== value || sourceOutlineTopsCache.width !== clientWidth) {
+    const tops = sourceLineTops(source, outlineItems.map(item => item.line))
+    sourceOutlineTopsCache = { value, width: clientWidth, tops }
   }
-  return index
+  const { tops } = sourceOutlineTopsCache
+  return lastHeadingAt(scrollTop + Math.min(96, clientHeight * 0.2), i => tops[i])
 }
 
 function scheduleOutlineUpdate(): void {
@@ -1781,7 +1763,7 @@ function setContent(content: string, flushHistory = false): void {
   }
   exitSourceMode()
   setMarkdownProgrammatically(body, flushHistory)
-  updateWordCount(body)
+  updateWordCount()
 }
 
 function getContent(): string {
@@ -2113,9 +2095,8 @@ async function init(): Promise<void> {
   api.onFormatCommand((id) => runFormatCommand(id as FormatCommandId))
   updateUiLanguage()
 
-  await createEditor('editor', (markdown) => {
-    updateWordCount(markdown)
-  }, () => {
+  await createEditor('editor', undefined, () => {
+    updateWordCount()
     if (!editorReady) return
     if (!applyingProgrammaticChange) setDirty()
     scheduleOutlineUpdate()
@@ -2227,8 +2208,9 @@ async function init(): Promise<void> {
     updateWordCount()
     scheduleOutlineUpdate()
   })
-  // Listen on CodeMirror's scroll container. `scrollend` releases the outline
-  // jump lock when scrolling settles.
+  // The outline tracks scrolling in both modes so it doubles as a progress
+  // view (#64); rAF keeps the rect reads to one batch per frame. `scrollend`
+  // also releases the outline jump lock as soon as a jump scroll settles.
   const scroller = editorScroller()
   scroller.addEventListener('scroll', scheduleOutlineActiveSync, { passive: true })
   sourceEl().addEventListener('scroll', scheduleOutlineActiveSync, { passive: true })

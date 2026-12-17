@@ -212,8 +212,8 @@ function imageRun(media: Media, alt: string, maxWidth: number, maxHeight: number
   })
 }
 
-function altRun(alt?: string): TextRun {
-  return new TextRun({ text: alt ? '[' + alt + ']' : '[image]', italics: true })
+function altRun(alt?: string, style: InlineStyle = {}): TextRun {
+  return new TextRun({ ...style, text: alt ? '[' + alt + ']' : '[image]', italics: true })
 }
 
 function figure(media: Media, caption: string, maxWidth: number, maxHeight: number, inTable = false): Paragraph[] {
@@ -251,7 +251,7 @@ function inlineRuns(nodes: MarkdownNode[] | undefined, context: ExportContext, s
       runs.push(new ExternalHyperlink({ link: node.url, children: inlineRuns(node.children, context, { ...style, style: 'Hyperlink' }, width) }))
     } else if (node.type === 'image') {
       const media = localImage(node.url, context)
-      runs.push(media ? imageRun(media, node.alt ?? '', width, 200) : altRun(node.alt))
+      runs.push(media ? imageRun(media, node.alt ?? '', width, 200) : altRun(node.alt, style))
     } else {
       runs.push(...inlineRuns(node.children, context, style, width))
     }

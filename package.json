@@ -1,6 +1,6 @@
 {
   "name": "colamd",
-  "version": "2.8.3",
+  "version": "2.8.5",
   "description": "A free, elegant Markdown editor for macOS, Windows and Linux. Simple by design, always in sync with the file on disk.",
   "main": "dist/main/index.js",
   "author": {
@@ -23,12 +23,15 @@
     "dist:linux": "electron-vite build && electron-builder --linux",
     "build:web": "vite build --config vite.web.config.ts",
     "preview:web": "vite preview --config vite.web.config.ts",
+    "check:invariants": "node scripts/check-invariants.mjs",
     "check:theme-colors": "node scripts/check-theme-colors.mjs",
+    "check:ci": "npx tsc -p tsconfig.main.json --noEmit && npx tsc -p tsconfig.preload.json --noEmit && npx tsc -p tsconfig.renderer.json --noEmit && npx tsc -p tsconfig.web.json --noEmit && npm run check:invariants && npm run check:theme-colors && npm run verify:markdown && npm run verify:table-syntax && npm run verify:docx && node scripts/verify-live-preview.mjs && node scripts/verify-image-export-contract.mjs",
     "verify:inline-math": "node scripts/verify-inline-math.mjs",
     "verify:markdown": "node scripts/verify-markdown.mjs",
     "verify:rename": "node scripts/verify-rename.mjs",
     "verify:links": "node scripts/verify-links.mjs",
     "verify:features": "node scripts/verify-features.mjs",
+    "verify:caret-vertical": "node scripts/verify-caret-vertical.mjs",
     "verify:list": "node scripts/verify-list-input.mjs",
     "verify:tables": "node scripts/verify-tables.mjs",
     "verify:table-caret": "node scripts/verify-table-caret.mjs",

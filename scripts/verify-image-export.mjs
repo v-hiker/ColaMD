@@ -15,7 +15,7 @@ import { fileURLToPath } from 'node:url'
 import { tmpdir } from 'node:os'
 
 import { assertBuildFresh } from './build-freshness.mjs'
-import { stopVerifyApp, verifyWorkdir } from './verify-workdir.mjs'
+import { stopVerifyApp, verifyWorkdir, waitForDebugPort } from './verify-workdir.mjs'
 
 const APP = fileURLToPath(new URL('..', import.meta.url))
 let WORK
@@ -153,8 +153,6 @@ function analyseCode(paths, rows) {
 }
 
 async function runCase(testCase) {
-  const port = 9500 + Math.floor(Math.random() * 400)
-  const inspect = port + 1000
   const dir = join(EVIDENCE, testCase.name)
   mkdirSync(dir, { recursive: true })
   const fixture = join(dir, `${testCase.name}.md`)
@@ -163,15 +161,17 @@ async function runCase(testCase) {
 
   const log = openSync(join(dir, 'electron.log'), 'a')
   const electron = createRequire(import.meta.url)('electron')
-  const child = spawn(electron, ['scripts/offscreen-window.cjs', fixture, `--user-data-dir=${join(WORK, testCase.name, 'udd')}`,
+  const profile = join(WORK, testCase.name, 'udd')
+  const child = spawn(electron, ['scripts/offscreen-window.cjs', fixture, `--user-data-dir=${profile}`,
     // sRGB：macOS 的显示色彩管理会把取色值整体挪动，验证要在确定的色彩空间里做
     '--force-color-profile=srgb',
     ...(process.env.COLAMD_VERIFY_DPR ? [`--force-device-scale-factor=${process.env.COLAMD_VERIFY_DPR}`] : []),
-    `--remote-debugging-port=${port}`, `--inspect=${inspect}`
+    '--remote-debugging-port=0', '--inspect=0'
   ], { cwd: APP, stdio: ['ignore', log, log], detached: true })
   closeSync(log)
 
   try {
+    const [port, inspect] = await Promise.all([waitForDebugPort(profile, child), waitForDebugPort(profile, child, 'main')])
     const page = await waitTarget(port, (t) => t.type === 'page' && /index\.html/.test(t.url))
     const mainTarget = await waitTarget(inspect, (t) => t.type === 'node')
     const renderer = await connect(page.webSocketDebuggerUrl)
@@ -257,7 +257,7 @@ async function runCase(testCase) {
     return { pages, analysed, dpr }
   } finally {
     if (child.exitCode === null) child.kill()
-    stopVerifyApp(WORK)
+    stopVerifyApp(profile)
     await sleep(300)
   }
 }

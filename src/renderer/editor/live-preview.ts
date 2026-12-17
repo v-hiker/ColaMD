@@ -34,9 +34,10 @@ import { inlineMathClickOffset } from './inline-math-click'
 import { QUOTE_PREFIX_RE, parseListLine } from './list-model'
 import { renderMermaid, attachDiagramZoom, detachDiagramZoom, isDiagramZoomed } from './mermaid-bridge'
 import { sanitizeHTML, cleanStyle, isSafeURL } from './html-sanitize'
-import { footnoteDefinitions, footnoteNumbers, FOOTNOTE_REF_RE } from './footnotes'
+import { footnoteNumbers, FOOTNOTE_REF_RE } from './footnotes'
 import { openImageOverlay } from './image-overlay'
 import { isChinese } from '../ui-language'
+import { unescapeTablePipes } from '../../shared/markdown-tables'
 
 /** 给区间加样式类，不隐藏任何字符。 */
 const MARK = Decoration.mark.bind(Decoration)
@@ -345,9 +346,24 @@ export const documentFileUrlField = StateField.define<string | null>({
   },
 })
 
+/**
+ * 外壳可以接管图片地址的解析：例如宿主用自定义 scheme 托管磁盘图片（`file://` 在
+ * 那里加载不了），或者相对路径解析后还要带上访问令牌。收到的是去掉尖括号的原始地址
+ * 和当前文档的 fileUrl；返回 null 表示不接管，按默认规则解析。只影响画到屏幕上的
+ * 地址，文件里写的那串路径不动。在创建编辑器或载入文档之前设置。
+ */
+export type ImageUrlResolver = (src: string, base: string | null) => string | null
+let imageUrlResolver: ImageUrlResolver | null = null
+
+export function setImageUrlResolver(resolver: ImageUrlResolver | null): void {
+  imageUrlResolver = resolver
+}
+
 /** 把文件里的图片地址解析成浏览器能加载的地址。 */
 function resolveImageSrc(raw: string, base: string | null): string {
   const value = raw.trim().replace(/^<|>$/g, '')
+  const custom = imageUrlResolver?.(value, base)
+  if (custom != null) return custom
   if (/^(?:https?:|file:|data:|blob:)/i.test(value)) return value
   if (!base) return value
   try {
@@ -580,6 +596,9 @@ class MathWidget extends WidgetType {
  * list-renumber.ts 把序号写回文件，不是靠画出来的假数字）。
  */
 class ListBulletWidget extends WidgetType {
+  // 每次重建装饰都会新建圆点；不认同类为相等，CodeMirror 会把整篇的列表行都当成变了，
+  // 重画 DOM，视口外的行还会丢掉量好的高度改用估算，上方内容整体移位。
+  eq(other: WidgetType): boolean { return other instanceof ListBulletWidget }
   toDOM(): HTMLElement {
     const span = document.createElement('span')
     span.className = 'cm-md-li-bullet'
@@ -757,10 +776,32 @@ function collectTableBounds(tree: ReturnType<typeof syntaxTree>, front: Excluded
   return { tables, cells }
 }
 
+// 语法树按起点有序，但属性区和代码可能重叠。先合并，随后按终点二分。
+function mergedExclusions(ranges: Excluded[]): Excluded[] {
+  const result: Excluded[] = []
+  for (const range of ranges) {
+    const last = result.at(-1)
+    if (last && range.from <= last.to) last.to = Math.max(last.to, range.to)
+    else result.push({ ...range })
+  }
+  return result
+}
+
+function firstOverlap(ranges: Excluded[], start: number): number {
+  let lo = 0, hi = ranges.length
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1
+    if (ranges[mid].to <= start) lo = mid + 1
+    else hi = mid
+  }
+  return lo
+}
+
 function sliceExcluded(excluded: Excluded[], from: number, to: number): Excluded[] {
   const out: Excluded[] = []
-  for (const e of excluded) {
-    if (e.to <= from || e.from >= to) continue
+  for (let i = firstOverlap(excluded, from); i < excluded.length; i++) {
+    const e = excluded[i]
+    if (e.from >= to) break
     out.push({ from: Math.max(e.from, from) - from, to: Math.min(e.to, to) - from })
   }
   return out
@@ -775,7 +816,8 @@ function scanDocumentMath(text: string, excluded: Excluded[], tables: Excluded[]
     if (!/[$\\]/.test(slice)) continue
     const inner = scanMath(slice, sliceExcluded(excluded, cell.from, cell.to))
     for (const r of inner) {
-      out.push({ from: cell.from + r.from, to: cell.from + r.to, code: r.code, block: false })
+      // 格内的 `\|` 是表格层的转义，交给 KaTeX 前按 GFM 还原，否则会画成 ‖。
+      out.push({ from: cell.from + r.from, to: cell.from + r.to, code: unescapeTablePipes(r.code), block: false })
     }
   }
   out.sort((a, b) => a.from - b.from)
@@ -792,13 +834,12 @@ function collectHighlight(
 ): void {
   if (!text.includes('==')) return
   const scanSlice = (slice: string, offset: number, blocked: Excluded[]) => {
-    const overlapsBlocked = (start: number, end: number) => blocked.some((e) => start < e.to && end > e.from)
     HIGHLIGHT_RE.lastIndex = 0
     let match: RegExpExecArray | null
     while ((match = HIGHLIGHT_RE.exec(slice)) !== null) {
       const start = offset + match.index
       const end = start + match[0].length
-      if (overlapsBlocked(start, end)) continue
+      if (blocked[firstOverlap(blocked, start)]?.from < end) continue
       const active = isActiveLine(state, start)
       // 藏定界符，给中间那段加底色；光标在这一行时定界符露出来，但仍要能认出来
       const delimiter = (from: number, to: number) =>
@@ -812,7 +853,7 @@ function collectHighlight(
     scanSlice(text, 0, excluded)
     return
   }
-  scanSlice(text, 0, [...excluded, ...tables])
+  scanSlice(text, 0, mergedExclusions([...excluded, ...tables].sort((a, b) => a.from - b.from)))
   for (const cell of cells) {
     const slice = text.slice(cell.from, cell.to)
     if (!slice.includes('==')) continue
@@ -1076,7 +1117,6 @@ class FootnoteRefWidget extends WidgetType {
 
 function collectFootnotes(state: EditorState, text: string, ranges: DecorationRange[], front: Range | null): void {
   const numbers = footnoteNumbers(text)
-  const definitions = footnoteDefinitions(text)
 
   // 引用：整段 `[^note]` 换成上标数字
   FOOTNOTE_REF_RE.lastIndex = 0
@@ -1085,7 +1125,6 @@ function collectFootnotes(state: EditorState, text: string, ranges: DecorationRa
     const from = match.index
     const to = from + match[0].length
     if (front && inRange(front, from)) continue
-    if (definitions.has(match[1]) === false && numbers.has(match[1]) === false) continue
     if (isActiveLine(state, from)) continue
     ranges.push({
       from,
@@ -1184,7 +1223,9 @@ function collectHTML(
     }
     let parent = node.node.parent
     while (parent && parent.name !== 'TableCell') parent = parent.parent
-    const source = state.doc.sliceString(node.from, node.to)
+    // 格子里属性值中的 `|` 写成了 `\|` 才不分格，画之前按 GFM 还原（见 unescapeTablePipes）。
+    const raw = state.doc.sliceString(node.from, node.to)
+    const source = parent ? unescapeTablePipes(raw) : raw
     const widget = parent && /^<br\s*\/?\s*>$/i.test(source) ? TableBreakWidget : HTMLWidget
     ranges.push({
       from: node.from,
@@ -1326,23 +1367,22 @@ function collectBlocks(
   front: Range | null,
   mathRanges: MathRange[],
   zones: ActiveZone[],
+  breaks: number[],
 ): void {
   // 引用块里有没有字，按块起点记一次：同一块里的每个空 `>` 行都要问，不能每次重切整块。
   const quoteHasText = new Map<number, boolean>()
   iterateContent(state, front, (node) => {
     switch (node.name) {
       case 'Blockquote': {
-        // Lezer 的块终点可能停在最后一段正文；显式空引用行仍属于这个块，
-        // 尤其是刚按 Enter 补出的 `> `。不把下一条普通空行算进引用。
-        let end = state.doc.lineAt(node.to).number
-        while (end < state.doc.lines && /^[ \t]*(?:>[ \t]*)+$/.test(state.doc.line(end + 1).text)) end++
-        pushBlockLines(state, node.from, state.doc.line(end).to, 'cm-md-blockquote', ranges)
+        // 空引用行已有自己的语法归属，相邻容器按各自的范围绘制。
+        pushBlockLines(state, node.from, node.to, 'cm-md-blockquote', ranges)
         break
       }
       case 'HorizontalRule': {
         // 行装饰：`---` 本身要藏起来，横线靠行的上边框画。
         // （属性区里的 `---` 是 YAML 的分隔符，已被 iterateContent 挡在外面）
         const lineFrom = state.doc.lineAt(node.from).from
+        breaks.push(lineFrom)
         ranges.push({ from: lineFrom, to: lineFrom, deco: BLOCK('cm-md-hr') })
         if (!isActiveLine(state, node.from)) {
           ranges.push({ from: node.from, to: node.to, deco: hide(node.from, node.to) })
@@ -1656,28 +1696,20 @@ function collectInline(state: EditorState, ranges: DecorationRange[], front: Ran
 export const PAGE_CLASS_PREFIX = 'cm-md-page-'
 export const PAGE_START_CLASS = 'cm-md-page-start'
 
-function collectPages(state: EditorState, ranges: DecorationRange[], front: Range | null): void {
-  const breaks: number[] = []
-  iterateContent(state, front, (node) => {
-    if (node.name !== 'HorizontalRule') return
-    breaks.push(state.doc.lineAt(node.from).number)
-  })
-
+function collectPages(text: string, ranges: DecorationRange[], breaks: number[]): void {
+  // 与块装饰共用分隔线位置。按 LF 遍历原文，保留末尾空行，每页只建两种行装饰。
   let page = 0
-  let nextBreak = 0
+  let lineFrom = 0
+  let regular = BLOCK(PAGE_CLASS_PREFIX + page)
   let startsPage = true
-  for (let n = 1; n <= state.doc.lines; n++) {
-    const lineFrom = state.doc.line(n).from
-    const classes = [`${PAGE_CLASS_PREFIX}${page}`]
-    if (startsPage) classes.push(PAGE_START_CLASS)
-    ranges.push({ from: lineFrom, to: lineFrom, deco: BLOCK(classes.join(' ')) })
-    startsPage = false
-    // 分隔线归它结束的那一页，下一行开新的一页
-    if (nextBreak < breaks.length && breaks[nextBreak] === n) {
-      page++
-      nextBreak++
-      startsPage = true
-    }
+  for (;;) {
+    const deco = startsPage ? BLOCK(PAGE_CLASS_PREFIX + page + ' ' + PAGE_START_CLASS) : regular
+    ranges.push({ from: lineFrom, to: lineFrom, deco })
+    const end = text.indexOf('\n', lineFrom)
+    if (end < 0) break
+    startsPage = breaks[page] === lineFrom
+    if (startsPage) regular = BLOCK(PAGE_CLASS_PREFIX + ++page)
+    lineFrom = end + 1
   }
 }
 
@@ -1730,11 +1762,11 @@ function buildDecorations(state: EditorState, flash: { from: number; to: number 
   const text = state.doc.toString()
   const needsScan = /[$\\]|==/.test(text)
   const tree = syntaxTree(state)
-  const excluded = needsScan ? excludedRanges(text, tree) : []
+  const excluded = needsScan ? mergedExclusions(excludedRanges(text, tree)) : []
   // 属性区的区间要算一次、多处用：压淡它、把它里面的 YAML 排出 markdown 排版、
   // 不让它的 `---` 被当成分页。
   const front = frontmatterRange(text)
-  const tableBounds = needsScan ? collectTableBounds(tree, front) : { tables: [], cells: [] }
+  const tableBounds = needsScan && text.includes('|') ? collectTableBounds(tree, front) : { tables: [], cells: [] }
 
   // Chromium's tagged PDF uses accessible headings for native outline destinations.
   if (exportingCleanly(state)) {
@@ -1750,16 +1782,18 @@ function buildDecorations(state: EditorState, flash: { from: number; to: number 
   }
 
   const mathRanges = /[$\\]/.test(text) ? scanDocumentMath(text, excluded, tableBounds.tables, tableBounds.cells) : []
-  collectBlocks(state, ranges, front, mathRanges, zones)
-  collectLinks(state, ranges, front)
-  collectFootnotes(state, text, ranges, front)
-  collectHTML(state, ranges, front, zones)
-  collectImages(state, ranges, front)
-  collectPages(state, ranges, front)
+  const breaks: number[] = []
+  collectBlocks(state, ranges, front, mathRanges, zones, breaks)
+  const brackets = text.includes('[')
+  if (brackets) collectLinks(state, ranges, front)
+  if (brackets && text.includes('[^')) collectFootnotes(state, text, ranges, front)
+  if (text.includes('<')) collectHTML(state, ranges, front, zones)
+  if (brackets && text.includes('![')) collectImages(state, ranges, front)
+  collectPages(text, ranges, breaks)
   collectInline(state, ranges, front)
   collectFrontmatter(state, ranges, front, zones)
-  collectTaskItems(state, ranges, front)
-  collectMermaid(state, text, ranges, front, zones)
+  if (brackets) collectTaskItems(state, ranges, front)
+  if (text.includes('mermaid')) collectMermaid(state, text, ranges, front, zones)
   collectHighlight(state, text, ranges, excluded, tableBounds.tables, tableBounds.cells)
   // 公式放最后：它覆盖区间，其它装饰不该插进它里面
   collectMath(state, mathRanges, ranges, zones)

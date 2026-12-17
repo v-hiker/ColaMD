@@ -38,7 +38,7 @@ function check(name, ok, detail = '') {
 const stub = join(WORK, 'electron-stub.cjs')
 const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+b9ncAAAAASUVORK5CYII='
 writeFileSync(stub, `const pixel = { isEmpty: () => false, getSize: () => ({ width: 1, height: 1 }), toPNG: () => Buffer.from('${PNG}', 'base64') }
-module.exports = { nativeImage: { createFromDataURL: () => pixel } }\n`)
+module.exports = { nativeImage: { createFromDataURL: () => pixel, createFromPath: () => ({ isEmpty: () => true }) } }\n`)
 const bundle = join(WORK, 'docx-export.cjs')
 await build({ entryPoints: [join(APP, 'src/main/docx-export.ts')], bundle: true, platform: 'node',
   format: 'cjs', alias: { electron: stub }, outfile: bundle, logLevel: 'error' })
@@ -153,5 +153,17 @@ check('列表项里表格在后续段落之前', at('表头甲') >= 0 && at('表
 check('列表项里代码在后续段落之前', at('代码行') >= 0 && at('代码行') < at('代码后的段落'), `代码 ${at('代码行')} 段落 ${at('代码后的段落')}`)
 check('以段落开头的项仍和符号同一行', /• <\/w:t>(?:(?!<\/w:p>).)*普通项文字/s.test(listXml))
 
+// 6. 表头：首行标为 Word 标题行（跨页重复）并加粗，数据行不加粗
+const tablePath = join(WORK, 'table.docx')
+writeFileSync(tablePath, await markdownToDocx({ content: '| 表头甲 | `代码头` | ![图标](x.png) |\n|---|---|---|\n| 格一 | 格二 | 格三 |\n', sourcePath: null }))
+const tableXml = readPart('word/document.xml', tablePath)
+const rows = tableXml.match(/<w:tr>(?:(?!<\/w:tr>).)*<\/w:tr>/gs) ?? []
+const [headerRow = '', dataRow = ''] = rows
+// 每段文字所在的 run 是否加粗：表头里普通字、行内代码、图片替代文字都要加粗。
+const runOf = (row, text) => new RegExp(`<w:r>(?:(?!</w:r>).)*${text}(?:(?!</w:r>).)*</w:r>`, 's').exec(row)?.[0] ?? ''
+check('表格导出两行', rows.length === 2 && dataRow.includes('格一'), String(rows.length))
+check('表头行跨页重复', /<w:tblHeader\/>/.test(headerRow) && headerRow.includes('表头甲'), headerRow.slice(0, 200))
+check('表头文字、代码、图片替代文字都加粗', ['表头甲', '代码头', '\\[图标\\]'].every(text => /<w:b\/>/.test(runOf(headerRow, text))), headerRow.slice(0, 400))
+check('数据行不加粗也不重复', !/<w:b\/>/.test(dataRow) && !/<w:tblHeader\/>/.test(dataRow))
 console.log(`\n${passed} passed / ${failed} failed`)
 if (failed > 0) process.exitCode = 1
